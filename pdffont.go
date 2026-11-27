@@ -226,8 +226,7 @@ func (face *Face) CompactSubset() error {
 	slices.Sort(oldGlyphs)
 
 	// Create subset input
-	input := subset.NewInput()
-	input.Flags = subset.FlagDropLayoutTables
+	input := newPDFSubsetInput()
 	for _, gid := range oldGlyphs {
 		input.AddGlyph(gid)
 	}
@@ -467,8 +466,7 @@ func (face *Face) finish() error {
 	useCompactMapping := face.glyphMap != nil
 
 	// Create subset input
-	input := subset.NewInput()
-	input.Flags = subset.FlagDropLayoutTables
+	input := newPDFSubsetInput()
 	if !useCompactMapping {
 		input.Flags |= subset.FlagRetainGIDs
 	}
@@ -639,4 +637,17 @@ func (face *Face) finish() error {
 	})
 	fontObj.Save()
 	return nil
+}
+
+// newPDFSubsetInput returns the subset input for an embedded font. The
+// shaping is done, so the layout tables are dropped. name, post, gasp and
+// VDMX, which the subsetter keeps by default like hb-subset, are dropped
+// too: embedded fonts never carried them and the PDF does not need them.
+func newPDFSubsetInput() *subset.Input {
+	input := subset.NewInput()
+	input.Flags = subset.FlagDropLayoutTables
+	for _, tag := range []ot.Tag{ot.TagName, ot.TagPost, ot.TagGasp, ot.MakeTag('V', 'D', 'M', 'X')} {
+		input.DropTable(tag)
+	}
+	return input
 }
