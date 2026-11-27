@@ -6,7 +6,7 @@ toolchain go1.24.0
 
 require (
 	github.com/boxesandglue/gofpdi v1.0.26
-	github.com/boxesandglue/textshape v0.0.19
+	github.com/boxesandglue/textshape v0.0.22
 )
 
 require (
