@@ -658,13 +658,21 @@ func (face *Face) finish() error {
 // shaping is done, so the layout tables are dropped. name, post, gasp and
 // VDMX, which the subsetter keeps by default like hb-subset, are dropped
 // too: embedded fonts never carried them and the PDF does not need them.
+// The same goes for cmap: the subsetter writes the codepoints of the
+// requested glyphs into it like hb-subset, but a CIDFontType2 reaches its
+// glyphs through CIDToGIDMap and the text through ToUnicode, so the
+// font's cmap is unused (and Ghostscript rasterizes differently with it).
 func newPDFSubsetInput() *subset.Input {
 	input := subset.NewInput()
 	// A CID-keyed CFF font is embedded as CIDFontType0C, whose CIDs the
 	// viewer looks up in the font's charset. The content stream holds
 	// glyph IDs, so the subset needs CID = GID.
-	input.Flags = subset.FlagDropLayoutTables | subset.FlagCFFIdentityCharset
-	for _, tag := range []ot.Tag{ot.TagName, ot.TagPost, ot.TagGasp, ot.MakeTag('V', 'D', 'M', 'X')} {
+	//
+	// The .notdef outline is kept: hb-subset empties it by default, but a
+	// character the font does not have is set as glyph 0, and the viewer
+	// should show it as a box instead of nothing.
+	input.Flags = subset.FlagDropLayoutTables | subset.FlagCFFIdentityCharset | subset.FlagNotdefOutline
+	for _, tag := range []ot.Tag{ot.TagName, ot.TagPost, ot.TagGasp, ot.MakeTag('V', 'D', 'M', 'X'), ot.TagCmap} {
 		input.DropTable(tag)
 	}
 	return input
