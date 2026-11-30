@@ -479,6 +479,9 @@ func (face *Face) finish() error {
 	if len(face.VariationSettings) > 0 {
 		Logger.Debug("Applying variation settings for instancing", "variations", face.VariationSettings)
 	}
+	if len(face.VariationSettings) > 0 {
+		input.PinAllAxesToDefault(face.face.Font)
+	}
 	variationKeys := make([]string, 0, len(face.VariationSettings))
 	for tag := range face.VariationSettings {
 		variationKeys = append(variationKeys, tag)
@@ -486,7 +489,7 @@ func (face *Face) finish() error {
 	sort.Strings(variationKeys)
 	for _, tag := range variationKeys {
 		value := face.VariationSettings[tag]
-		input.PinAxisLocation(ot.MakeTag(tag[0], tag[1], tag[2], tag[3]), float32(value))
+		input.PinAxisLocation(face.face.Font, ot.MakeTag(tag[0], tag[1], tag[2], tag[3]), float32(value))
 	}
 
 	// Subset the font.
