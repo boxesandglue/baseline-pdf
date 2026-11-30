@@ -2,7 +2,6 @@ package pdf
 
 import (
 	"crypto/md5"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -79,18 +78,7 @@ func (face *Face) RegisterGlyph(glyphID int, components string) {
 	}
 }
 
-// tagCFF2 is the table tag of CFF2 outlines (variable OpenType/CFF).
-var tagCFF2 = ot.MakeTag('C', 'F', 'F', '2')
-
-// ErrCFF2NotSupported is returned when a font has CFF2 outlines. The
-// subsetter cannot write them yet and PDF can only embed CFF (version 1),
-// so the font would end up in the PDF without any glyphs.
-var ErrCFF2NotSupported = errors.New("CFF2 outlines (variable OpenType/CFF font) are not supported, use the TrueType (.ttf) version of the font")
-
 func fillFaceObject(otFace *ot.Face, pw *PDF) (*Face, error) {
-	if otFace.Font.HasTable(tagCFF2) {
-		return nil, ErrCFF2NotSupported
-	}
 	shaper, err := ot.NewShaper(otFace.Font)
 	if err != nil {
 		return nil, err
@@ -237,13 +225,9 @@ func (face *Face) CompactSubset() error {
 	}
 	slices.Sort(oldGlyphs)
 
-	// Create subset input
-	input := newPDFSubsetInput()
-	for _, gid := range oldGlyphs {
-		input.AddGlyph(gid)
-	}
-
-	// Create plan and get glyph map
+	// Create plan and get glyph map. The input is the one finish uses,
+	// pinned axes included, so the map fits the embedded subset.
+	input := face.subsetInput(oldGlyphs)
 	plan, err := subset.CreatePlan(face.face.Font, input)
 	if err != nil {
 		return err
@@ -477,31 +461,12 @@ func (face *Face) finish() error {
 	// If not, use FlagRetainGIDs so old GIDs in content streams still work
 	useCompactMapping := face.glyphMap != nil
 
-	// Create subset input
-	input := newPDFSubsetInput()
-	if !useCompactMapping {
-		input.Flags |= subset.FlagRetainGIDs
-	}
-	for _, gid := range oldGlyphs {
-		input.AddGlyph(gid)
-	}
-
-	// Apply variation settings for instancing (creates static font from variable).
-	// Pin axes in sorted-tag order so the resulting instance is byte-stable.
 	if len(face.VariationSettings) > 0 {
 		Logger.Debug("Applying variation settings for instancing", "variations", face.VariationSettings)
 	}
-	if len(face.VariationSettings) > 0 {
-		input.PinAllAxesToDefault(face.face.Font)
-	}
-	variationKeys := make([]string, 0, len(face.VariationSettings))
-	for tag := range face.VariationSettings {
-		variationKeys = append(variationKeys, tag)
-	}
-	sort.Strings(variationKeys)
-	for _, tag := range variationKeys {
-		value := face.VariationSettings[tag]
-		input.PinAxisLocation(face.face.Font, ot.MakeTag(tag[0], tag[1], tag[2], tag[3]), float32(value))
+	input := face.subsetInput(oldGlyphs)
+	if !useCompactMapping {
+		input.Flags |= subset.FlagRetainGIDs
 	}
 
 	// Subset the font.
@@ -550,7 +515,8 @@ func (face *Face) finish() error {
 
 	if isCFF {
 		// For CFF fonts, PDF needs only the raw CFF table data,
-		// not the full SFNT/OTF file
+		// not the full SFNT/OTF file. A CFF2 font has been downgraded
+		// to CFF above.
 		subsetFont, err := ot.ParseFont(subsetData, 0)
 		if err != nil {
 			return fmt.Errorf("failed to parse subset font: %w", err)
@@ -652,6 +618,40 @@ func (face *Face) finish() error {
 	})
 	fontObj.Save()
 	return nil
+}
+
+// subsetInput returns the subset input for the embedded font with the
+// given glyphs (old glyph IDs) and the face's variation settings.
+//
+// PDF has no variable fonts, so an instance is a full one: the axes
+// without a setting are pinned to their default first. A CFF2 font is
+// always instanced, even without settings, because PDF embeds only CFF
+// (version 1): the subsetter writes the full instance as a CID-keyed CFF
+// table (FlagDowngradeCFF2), which goes into FontFile3 like any other CFF
+// font. Axes are pinned in sorted-tag order so the instance is
+// byte-stable.
+func (face *Face) subsetInput(glyphs []ot.GlyphID) *subset.Input {
+	input := newPDFSubsetInput()
+	for _, gid := range glyphs {
+		input.AddGlyph(gid)
+	}
+	isCFF2 := face.face.IsCFF2()
+	if len(face.VariationSettings) > 0 || isCFF2 {
+		input.PinAllAxesToDefault(face.face.Font)
+	}
+	if isCFF2 {
+		input.Flags |= subset.FlagDowngradeCFF2
+	}
+	variationKeys := make([]string, 0, len(face.VariationSettings))
+	for tag := range face.VariationSettings {
+		variationKeys = append(variationKeys, tag)
+	}
+	sort.Strings(variationKeys)
+	for _, tag := range variationKeys {
+		value := face.VariationSettings[tag]
+		input.PinAxisLocation(face.face.Font, ot.MakeTag(tag[0], tag[1], tag[2], tag[3]), float32(value))
+	}
+	return input
 }
 
 // newPDFSubsetInput returns the subset input for an embedded font. The
