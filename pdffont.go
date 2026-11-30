@@ -662,6 +662,10 @@ func (face *Face) finish() error {
 // requested glyphs into it like hb-subset, but a CIDFontType2 reaches its
 // glyphs through CIDToGIDMap and the text through ToUnicode, so the
 // font's cmap is unused (and Ghostscript rasterizes differently with it).
+// The variation tables, which the subsetter keeps like hb-subset when no
+// axis is pinned, are dropped as well: PDF has no variable fonts, a viewer
+// draws the default outlines, and a variable font that should look
+// different is instanced before (VariationSettings).
 func newPDFSubsetInput() *subset.Input {
 	input := subset.NewInput()
 	// A CID-keyed CFF font is embedded as CIDFontType0C, whose CIDs the
@@ -672,7 +676,8 @@ func newPDFSubsetInput() *subset.Input {
 	// character the font does not have is set as glyph 0, and the viewer
 	// should show it as a box instead of nothing.
 	input.Flags = subset.FlagDropLayoutTables | subset.FlagCFFIdentityCharset | subset.FlagNotdefOutline
-	for _, tag := range []ot.Tag{ot.TagName, ot.TagPost, ot.TagGasp, ot.MakeTag('V', 'D', 'M', 'X'), ot.TagCmap} {
+	for _, tag := range []ot.Tag{ot.TagName, ot.TagPost, ot.TagGasp, ot.MakeTag('V', 'D', 'M', 'X'), ot.TagCmap,
+		ot.TagFvar, ot.TagAvar, ot.TagSTAT, ot.TagMvar, ot.TagCvar, ot.TagGvar, ot.TagHvar, ot.TagVvar} {
 		input.DropTable(tag)
 	}
 	return input
