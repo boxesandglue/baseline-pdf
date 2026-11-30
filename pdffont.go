@@ -2,6 +2,7 @@ package pdf
 
 import (
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -78,7 +79,18 @@ func (face *Face) RegisterGlyph(glyphID int, components string) {
 	}
 }
 
+// tagCFF2 is the table tag of CFF2 outlines (variable OpenType/CFF).
+var tagCFF2 = ot.MakeTag('C', 'F', 'F', '2')
+
+// ErrCFF2NotSupported is returned when a font has CFF2 outlines. The
+// subsetter cannot write them yet and PDF can only embed CFF (version 1),
+// so the font would end up in the PDF without any glyphs.
+var ErrCFF2NotSupported = errors.New("CFF2 outlines (variable OpenType/CFF font) are not supported, use the TrueType (.ttf) version of the font")
+
 func fillFaceObject(otFace *ot.Face, pw *PDF) (*Face, error) {
+	if otFace.Font.HasTable(tagCFF2) {
+		return nil, ErrCFF2NotSupported
+	}
 	shaper, err := ot.NewShaper(otFace.Font)
 	if err != nil {
 		return nil, err
@@ -140,7 +152,7 @@ func (pw *PDF) LoadFace(filename string, idx int) (*Face, error) {
 	}
 	f, err := fillFaceObject(otFace, pw)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", filename, err)
 	}
 	f.pw = pw
 	f.fontobject = pw.NewObject()
