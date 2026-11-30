@@ -660,7 +660,10 @@ func (face *Face) finish() error {
 // too: embedded fonts never carried them and the PDF does not need them.
 func newPDFSubsetInput() *subset.Input {
 	input := subset.NewInput()
-	input.Flags = subset.FlagDropLayoutTables
+	// A CID-keyed CFF font is embedded as CIDFontType0C, whose CIDs the
+	// viewer looks up in the font's charset. The content stream holds
+	// glyph IDs, so the subset needs CID = GID.
+	input.Flags = subset.FlagDropLayoutTables | subset.FlagCFFIdentityCharset
 	for _, tag := range []ot.Tag{ot.TagName, ot.TagPost, ot.TagGasp, ot.MakeTag('V', 'D', 'M', 'X')} {
 		input.DropTable(tag)
 	}
