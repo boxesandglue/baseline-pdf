@@ -4,6 +4,7 @@ import (
 	"crypto/md5"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -25,7 +26,7 @@ type Face struct {
 	pw                *PDF
 	face              *ot.Face
 	glyphMap          map[ot.GlyphID]ot.GlyphID // old GID -> new GID (set after subsetting)
-	VariationSettings map[string]float64        // axis tag -> value for variable fonts
+	variationSettings map[string]float64        // axis tag -> value for variable fonts
 	Filename          string
 	PostscriptName    string
 	FaceID            int
@@ -183,8 +184,57 @@ func (face *Face) Codepoints(runes []rune) []int {
 // AdvanceWidth returns the advance width of the glyph with the given ID
 // in PDF text space units (1/1000 of text space, scaled by face.Scale).
 func (face *Face) AdvanceWidth(glyphID int) float64 {
-	adv := face.face.HorizontalAdvance(ot.GlyphID(glyphID))
+	adv := face.HorizontalAdvance(ot.GlyphID(glyphID))
 	return float64(adv) / float64(face.UnitsPerEM) * face.Scale
+}
+
+// HorizontalAdvance returns the advance width of the glyph in font units
+// at the face's variation settings, the advance the shaper gives the glyph
+// and the width the PDF declares for it. Without variation settings it is
+// the advance of the hmtx table.
+// HarfBuzz equivalent: hb_ot_get_glyph_h_advances in hb-ot-font.cc:382-470
+// (a font with coordinates, unscaled)
+func (face *Face) HorizontalAdvance(glyphID ot.GlyphID) float32 {
+	if len(face.variationSettings) > 0 && face.Shaper != nil {
+		return float32(face.Shaper.GetGlyphHAdvanceVar(glyphID))
+	}
+	return face.face.HorizontalAdvance(glyphID)
+}
+
+// SetVariationSettings sets the axis values (tag -> value in design units,
+// such as "wght" -> 700) of a variable font. The face is then this
+// instance: the shaper shapes with these values, HorizontalAdvance returns
+// its advances, and the font is embedded as this instance, with the axes
+// without a value at their default. Use a separate face for each set of
+// values.
+func (face *Face) SetVariationSettings(variations map[string]float64) {
+	face.variationSettings = variations
+	if face.Shaper == nil {
+		return
+	}
+	vars := make([]ot.Variation, 0, len(variations))
+	for _, tag := range slices.Sorted(maps.Keys(variations)) {
+		vars = append(vars, ot.Variation{Tag: axisTag(tag), Value: float32(variations[tag])})
+	}
+	face.Shaper.SetVariations(vars)
+}
+
+// VariationSettings returns the axis values set with SetVariationSettings.
+func (face *Face) VariationSettings() map[string]float64 {
+	return face.variationSettings
+}
+
+// axisTag converts an axis tag string such as "wght" to a tag, padded with
+// spaces like hb_tag_from_string.
+func axisTag(s string) ot.Tag {
+	var b [4]byte
+	for i := range b {
+		b[i] = ' '
+		if i < len(s) {
+			b[i] = s[i]
+		}
+	}
+	return ot.MakeTag(b[0], b[1], b[2], b[3])
 }
 
 // OTFace returns the underlying ot.Face for direct access.
@@ -327,7 +377,7 @@ func stemVPDF(f *ot.Face) int {
 // widthsPDF returns PDF width array for glyphs.
 // newGlyphs contains the new (post-subset) glyph IDs.
 // reverseMap maps new GID -> old GID for looking up widths in the original font.
-func widthsPDF(f *ot.Face, newGlyphs []ot.GlyphID, reverseMap map[ot.GlyphID]ot.GlyphID) string {
+func widthsPDF(face *Face, newGlyphs []ot.GlyphID, reverseMap map[ot.GlyphID]ot.GlyphID) string {
 	if len(newGlyphs) == 0 {
 		return "[]"
 	}
@@ -336,11 +386,14 @@ func widthsPDF(f *ot.Face, newGlyphs []ot.GlyphID, reverseMap map[ot.GlyphID]ot.
 	// scale from the font's units per em. CFF fonts usually have 1000, but
 	// not always: a CFF font with 4000 units per em would otherwise advance
 	// four times too far.
-	scale := float64(f.Upem()) / 1000.0
+	scale := float64(face.face.Upem()) / 1000.0
 
+	// The widths of the instance, which the shaper gave the glyphs and the
+	// content stream relies on, not those of the instanced font program:
+	// hb-subset can round the coordinates of an instance differently.
 	getWd := func(newGID ot.GlyphID) string {
 		oldGID := reverseMap[newGID]
-		advance := f.HorizontalAdvance(oldGID)
+		advance := face.HorizontalAdvance(oldGID)
 		return strconv.FormatFloat(float64(advance)/scale, 'f', -1, 64)
 	}
 
@@ -461,8 +514,8 @@ func (face *Face) finish() error {
 	// If not, use FlagRetainGIDs so old GIDs in content streams still work
 	useCompactMapping := face.glyphMap != nil
 
-	if len(face.VariationSettings) > 0 {
-		Logger.Debug("Applying variation settings for instancing", "variations", face.VariationSettings)
+	if len(face.variationSettings) > 0 {
+		Logger.Debug("Applying variation settings for instancing", "variations", face.variationSettings)
 	}
 	input := face.subsetInput(oldGlyphs)
 	if !useCompactMapping {
@@ -507,7 +560,7 @@ func (face *Face) finish() error {
 	}
 
 	// Generate subset tag using old GIDs and variations for consistency
-	tag := subsetTag(oldGlyphs, face.VariationSettings)
+	tag := subsetTag(oldGlyphs, face.variationSettings)
 
 	fontstream := pdfwriter.NewObject()
 
@@ -594,7 +647,7 @@ func (face *Face) finish() error {
 		"CIDSystemInfo":  `<< /Ordering (Identity) /Registry (Adobe) /Supplement 0 >>`,
 		"FontDescriptor": fontDescriptorObj.ObjectNumber.Ref(),
 		"Type":           "/Font",
-		"W":              widthsPDF(f, newGlyphs, reverseMap),
+		"W":              widthsPDF(face, newGlyphs, reverseMap),
 	}
 
 	if isCFF {
@@ -636,20 +689,14 @@ func (face *Face) subsetInput(glyphs []ot.GlyphID) *subset.Input {
 		input.AddGlyph(gid)
 	}
 	isCFF2 := face.face.IsCFF2()
-	if len(face.VariationSettings) > 0 || isCFF2 {
+	if len(face.variationSettings) > 0 || isCFF2 {
 		input.PinAllAxesToDefault(face.face.Font)
 	}
 	if isCFF2 {
 		input.Flags |= subset.FlagDowngradeCFF2
 	}
-	variationKeys := make([]string, 0, len(face.VariationSettings))
-	for tag := range face.VariationSettings {
-		variationKeys = append(variationKeys, tag)
-	}
-	sort.Strings(variationKeys)
-	for _, tag := range variationKeys {
-		value := face.VariationSettings[tag]
-		input.PinAxisLocation(face.face.Font, ot.MakeTag(tag[0], tag[1], tag[2], tag[3]), float32(value))
+	for _, tag := range slices.Sorted(maps.Keys(face.variationSettings)) {
+		input.PinAxisLocation(face.face.Font, axisTag(tag), float32(face.variationSettings[tag]))
 	}
 	return input
 }

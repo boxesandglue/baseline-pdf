@@ -30,7 +30,7 @@ func embedCFF2(t *testing.T, variations map[string]float64) (string, *ot.Face, *
 	if !face.face.IsCFF() || !face.face.IsCFF2() {
 		t.Fatalf("fixture must be CFF2, got IsCFF=%v IsCFF2=%v", face.face.IsCFF(), face.face.IsCFF2())
 	}
-	face.VariationSettings = variations
+	face.SetVariationSettings(variations)
 	face.RegisterChars(face.Codepoints([]rune("ABC")))
 	if err := face.finish(); err != nil {
 		t.Fatal(err)
