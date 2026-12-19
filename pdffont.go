@@ -27,6 +27,7 @@ type Face struct {
 	face              *ot.Face
 	glyphMap          map[ot.GlyphID]ot.GlyphID // old GID -> new GID (set after subsetting)
 	variationSettings map[string]float64        // axis tag -> value for variable fonts
+	editingFont       *Object                   // see WriteEditingFont
 	Filename          string
 	PostscriptName    string
 	FaceID            int
@@ -507,8 +508,6 @@ func writeUTF16BEHex(b *strings.Builder, s string) {
 
 // finish writes the font file to the PDF.
 func (face *Face) finish() error {
-	var err error
-	pdfwriter := face.pw
 	Logger.Info("Write font to PDF", "filename", face.Filename, "psname", face.PostscriptName)
 
 	// Collect glyphs to subset (old GIDs). Sort so subset.CreatePlan
@@ -571,15 +570,53 @@ func (face *Face) finish() error {
 	// Generate subset tag using old GIDs and variations for consistency
 	tag := subsetTag(oldGlyphs, face.variationSettings)
 
+	// The ToUnicode CMap lists only the glyphs the document used. The subset
+	// also holds the components of its composite glyphs (the dieresis of a
+	// precomposed "ä"), which never appear in a content stream: an entry for
+	// them would claim a mapping the text never had.
+	cmapGlyphs := make([]ot.GlyphID, 0, len(face.usedChar))
+	for _, newGID := range newGlyphs {
+		if face.usedChar[int(reverseMap[newGID])] {
+			cmapGlyphs = append(cmapGlyphs, newGID)
+		}
+	}
+	return face.writeType0(face.fontobject, type0Font{
+		name:       fontNamePDF(face.face, tag),
+		program:    subsetData,
+		glyphs:     newGlyphs,
+		cmapGlyphs: cmapGlyphs,
+		reverseMap: reverseMap,
+		components: face.glyphComponents,
+	})
+}
+
+// type0Font is what the two ways to embed a font have in common: the subset
+// for the content of the document (finish) and the whole font for form fields
+// (WriteEditingFont).
+type type0Font struct {
+	name       string                    // the /BaseFont, with a slash
+	program    []byte                    // SFNT file
+	glyphs     []ot.GlyphID              // the glyphs of the program, for the widths
+	cmapGlyphs []ot.GlyphID              // the glyphs in the ToUnicode CMap
+	reverseMap map[ot.GlyphID]ot.GlyphID // glyph of the program -> glyph of the face
+	components map[int]string            // glyph of the face -> source runes
+	full       bool                      // whole font for form fields
+}
+
+// writeType0 writes the font program, its descriptor, the ToUnicode CMap and
+// the descendant font of t, and t itself as fontObj.
+func (face *Face) writeType0(fontObj *Object, t type0Font) error {
+	var err error
+	pdfwriter := face.pw
 	fontstream := pdfwriter.NewObject()
 
 	isCFF := face.face.IsCFF()
 
-	if isCFF {
+	if isCFF && !t.full {
 		// For CFF fonts, PDF needs only the raw CFF table data,
 		// not the full SFNT/OTF file. A CFF2 font has been downgraded
 		// to CFF above.
-		subsetFont, err := ot.ParseFont(subsetData, 0)
+		subsetFont, err := ot.ParseFont(t.program, 0)
 		if err != nil {
 			return fmt.Errorf("failed to parse subset font: %w", err)
 		}
@@ -589,8 +626,10 @@ func (face *Face) finish() error {
 		}
 		fontstream.Data.Write(cffData)
 	} else {
-		// For TrueType fonts, PDF needs the full SFNT file
-		fontstream.Data.Write(subsetData)
+		// For TrueType fonts, PDF needs the full SFNT file. A CFF font for
+		// form fields is embedded as an OpenType file, so that the viewer
+		// has the cmap.
+		fontstream.Data.Write(t.program)
 	}
 	// PDF 1.7 §9.9 (Table 127): Length1 is the uncompressed length of
 	// the embedded font program. It is only specified for /FontFile
@@ -601,9 +640,12 @@ func (face *Face) finish() error {
 	fontstream.SetCompression(9)
 
 	fontstream.Dictionary = Dict{}
-	if isCFF {
+	switch {
+	case isCFF && t.full:
+		fontstream.Dictionary["Subtype"] = "/OpenType"
+	case isCFF:
 		fontstream.Dictionary["/Subtype"] = "/CIDFontType0C"
-	} else {
+	default:
 		fontstream.Dictionary["Length1"] = strconv.Itoa(uncompressedLen)
 	}
 	if err = fontstream.Save(); err != nil {
@@ -614,7 +656,7 @@ func (face *Face) finish() error {
 	f := face.face
 	fontDescriptor := Dict{
 		"Type":        "/FontDescriptor",
-		"FontName":    fontNamePDF(f, tag),
+		"FontName":    t.name,
 		"FontBBox":    bboxPDF(f),
 		"Ascent":      strconv.Itoa(glyphSpace(f, f.Ascender())),
 		"Descent":     strconv.Itoa(glyphSpace(f, f.Descender())),
@@ -634,29 +676,22 @@ func (face *Face) finish() error {
 	fdd := fontDescriptorObj.Dict(fontDescriptor)
 	fdd.Save()
 
-	// The ToUnicode CMap lists only the glyphs the document used. The subset
-	// also holds the components of its composite glyphs (the dieresis of a
-	// precomposed "ä"), which never appear in a content stream: an entry for
-	// them would claim a mapping the text never had.
-	cmapGlyphs := make([]ot.GlyphID, 0, len(face.usedChar))
-	for _, newGID := range newGlyphs {
-		if face.usedChar[int(reverseMap[newGID])] {
-			cmapGlyphs = append(cmapGlyphs, newGID)
-		}
-	}
-	cmapStr := cmapPDF(f, cmapGlyphs, reverseMap, face.glyphComponents)
+	cmapStr := cmapPDF(f, t.cmapGlyphs, t.reverseMap, t.components)
 	cmapObj := pdfwriter.NewObject()
 	cmapObj.Data.WriteString(cmapStr)
+	if t.full {
+		cmapObj.SetCompression(9)
+	}
 	if err = cmapObj.Save(); err != nil {
 		return err
 	}
 
 	cidFontType2 := Dict{
-		"BaseFont":       fontNamePDF(f, tag),
+		"BaseFont":       t.name,
 		"CIDSystemInfo":  `<< /Ordering (Identity) /Registry (Adobe) /Supplement 0 >>`,
 		"FontDescriptor": fontDescriptorObj.ObjectNumber.Ref(),
 		"Type":           "/Font",
-		"W":              widthsPDF(face, newGlyphs, reverseMap),
+		"W":              widthsPDF(face, t.glyphs, t.reverseMap),
 	}
 
 	if isCFF {
@@ -669,17 +704,15 @@ func (face *Face) finish() error {
 	d := cidFontType2Obj.Dict(cidFontType2)
 	d.Save()
 
-	fontObj := face.fontobject
 	fontObj.Dict(Dict{
-		"BaseFont":        fontNamePDF(f, tag),
+		"BaseFont":        t.name,
 		"DescendantFonts": "[" + cidFontType2Obj.ObjectNumber.Ref() + "]",
 		"Encoding":        "/Identity-H",
 		"Subtype":         "/Type0",
 		"ToUnicode":       cmapObj.ObjectNumber.Ref(),
 		"Type":            "/Font",
 	})
-	fontObj.Save()
-	return nil
+	return fontObj.Save()
 }
 
 // subsetInput returns the subset input for the embedded font with the
@@ -693,7 +726,12 @@ func (face *Face) finish() error {
 // font. Axes are pinned in sorted-tag order so the instance is
 // byte-stable.
 func (face *Face) subsetInput(glyphs []ot.GlyphID) *subset.Input {
-	input := newPDFSubsetInput()
+	return face.addToInput(newPDFSubsetInput(), glyphs)
+}
+
+// addToInput adds the glyphs and the instance of the face to input, see
+// subsetInput.
+func (face *Face) addToInput(input *subset.Input, glyphs []ot.GlyphID) *subset.Input {
 	for _, gid := range glyphs {
 		input.AddGlyph(gid)
 	}
@@ -718,11 +756,20 @@ func (face *Face) subsetInput(glyphs []ot.GlyphID) *subset.Input {
 // requested glyphs into it like hb-subset, but a CIDFontType2 reaches its
 // glyphs through CIDToGIDMap and the text through ToUnicode, so the
 // font's cmap is unused (and Ghostscript rasterizes differently with it).
+func newPDFSubsetInput() *subset.Input {
+	input := newPDFFontInput()
+	input.DropTable(ot.TagCmap)
+	return input
+}
+
+// newPDFFontInput is newPDFSubsetInput with the cmap table, for a font that a
+// viewer sets text in (WriteEditingFont).
+//
 // The variation tables, which the subsetter keeps like hb-subset when no
 // axis is pinned, are dropped as well: PDF has no variable fonts, a viewer
 // draws the default outlines, and a variable font that should look
 // different is instanced before (VariationSettings).
-func newPDFSubsetInput() *subset.Input {
+func newPDFFontInput() *subset.Input {
 	input := subset.NewInput()
 	// A CID-keyed CFF font is embedded as CIDFontType0C, whose CIDs the
 	// viewer looks up in the font's charset. The content stream holds
@@ -732,7 +779,7 @@ func newPDFSubsetInput() *subset.Input {
 	// character the font does not have is set as glyph 0, and the viewer
 	// should show it as a box instead of nothing.
 	input.Flags = subset.FlagDropLayoutTables | subset.FlagCFFIdentityCharset | subset.FlagNotdefOutline
-	for _, tag := range []ot.Tag{ot.TagName, ot.TagPost, ot.TagGasp, ot.MakeTag('V', 'D', 'M', 'X'), ot.TagCmap,
+	for _, tag := range []ot.Tag{ot.TagName, ot.TagPost, ot.TagGasp, ot.MakeTag('V', 'D', 'M', 'X'),
 		ot.TagFvar, ot.TagAvar, ot.TagSTAT, ot.TagMvar, ot.TagCvar, ot.TagGvar, ot.TagHvar, ot.TagVvar} {
 		input.DropTable(tag)
 	}
