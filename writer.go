@@ -73,7 +73,7 @@ type Pages struct {
 type Annotation struct {
 	Dictionary   Dict
 	Subtype      Name
-	Action       string
+	Action       string       // the /A entry, left out if empty
 	Rect         [4]float64   // x1, y1, x2, y2
 	Objectnumber Objectnumber // pre-reserved object number (0 = auto-assign)
 }
@@ -410,8 +410,10 @@ func (pw *PDF) writeDocumentCatalogAndPages() (Objectnumber, error) {
 			annotDict := Dict{
 				"Type":    "/Annot",
 				"Subtype": annot.Subtype.String(),
-				"A":       annot.Action,
 				"Rect":    fmt.Sprintf("[%s %s %s %s]", FloatToPoint(annot.Rect[0]), FloatToPoint(annot.Rect[1]), FloatToPoint(annot.Rect[2]), FloatToPoint(annot.Rect[3])),
+			}
+			if annot.Action != "" {
+				annotDict["A"] = annot.Action
 			}
 			maps.Copy(annotDict, annot.Dictionary)
 

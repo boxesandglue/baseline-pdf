@@ -68,29 +68,18 @@ type NameTreeData map[String]Objectnumber
 // hexadecimal form when placed in the PDF.
 type String string
 
+// TextString is a text string like String, but text outside PDFDocEncoding is
+// written as a literal string, (\376\377...), not in hexadecimal form. Both
+// mean the same, but some programs read a hexadecimal string as empty in the
+// value of a form field. Use it for the entries of form fields.
+type TextString string
+
 // stringToPDF returns an escaped string suitable to be used as a PDF object.
 // It uses PDFDocEncoding (parenthesized literal) when all characters are
 // representable, and falls back to UTF-16BE hex encoding otherwise.
 func stringToPDF(str string) string {
-	// Check if the string can be encoded in PDFDocEncoding.
-	canEncode := true
-	for _, r := range str {
-		if r <= 0x7F {
-			continue
-		}
-		if r >= 0x00A1 && r <= 0x00FF {
-			// Latin-1 supplement (excluding U+00A0 which is used for €)
-			continue
-		}
-		if _, ok := unicodeToPDFDocEncoding[r]; ok {
-			continue
-		}
-		canEncode = false
-		break
-	}
-
 	var out strings.Builder
-	if canEncode {
+	if inPDFDocEncoding(str) {
 		out.WriteRune('(')
 		for _, r := range str {
 			switch {
@@ -124,6 +113,58 @@ func stringToPDF(str string) string {
 	return out.String()
 }
 
+// inPDFDocEncoding reports whether PDFDocEncoding has all characters of str.
+func inPDFDocEncoding(str string) bool {
+	for _, r := range str {
+		if r <= 0x7F {
+			continue
+		}
+		if r >= 0x00A1 && r <= 0x00FF {
+			// Latin-1 supplement (excluding U+00A0 which is used for €)
+			continue
+		}
+		if _, ok := unicodeToPDFDocEncoding[r]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// textStringToPDF returns str as a literal string: in PDFDocEncoding if
+// possible, otherwise in UTF-16BE with a byte order mark. The bytes of the
+// UTF-16BE form that are not printable ASCII are written as octal escapes. A
+// viewer would read a carriage return as a line feed otherwise.
+func textStringToPDF(str string) string {
+	if inPDFDocEncoding(str) {
+		return stringToPDF(str)
+	}
+	var out strings.Builder
+	writeByte := func(c byte) {
+		switch {
+		case c == '(' || c == ')' || c == '\\':
+			out.WriteByte('\\')
+			out.WriteByte(c)
+		case c >= 0x20 && c <= 0x7E:
+			out.WriteByte(c)
+		default:
+			// Always three digits, the next byte may be a digit.
+			out.WriteByte('\\')
+			out.WriteByte('0' + c>>6)
+			out.WriteByte('0' + c>>3&7)
+			out.WriteByte('0' + c&7)
+		}
+	}
+	out.WriteByte('(')
+	writeByte(0xFE)
+	writeByte(0xFF)
+	for _, u := range utf16.Encode([]rune(str)) {
+		writeByte(byte(u >> 8))
+		writeByte(byte(u))
+	}
+	out.WriteByte(')')
+	return out.String()
+}
+
 // Serialize returns a string representation of the item as it may appear in the
 // PDF file. Arrays are written with square brackets, Dicts with double angle
 // brackets, Strings (PDF strings) with parentheses or single angle brackets,
@@ -152,6 +193,8 @@ func serializeLevel(item any, level int) string {
 		return hashToString(t, level+1)
 	case String:
 		return stringToPDF(string(t))
+	case TextString:
+		return textStringToPDF(string(t))
 	case NameTreeData:
 		// sort by key
 		var keys []string
