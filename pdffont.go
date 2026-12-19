@@ -423,6 +423,10 @@ func widthsPDF(face *Face, newGlyphs []ot.GlyphID, reverseMap map[ot.GlyphID]ot.
 	return b.String()
 }
 
+// maxBfchar is the number of entries one bfchar list of a CMap may have (Adobe
+// Technical Note #5014). A longer list has to be divided.
+const maxBfchar = 100
+
 // cmapPDF returns PDF ToUnicode CMap for glyphs.
 // newGlyphs contains the new (post-subset) glyph IDs.
 // reverseMap maps new GID -> old GID for looking up Unicode in the original font.
@@ -456,9 +460,14 @@ begincmap
 <0000><FFFF>
 endcodespacerange
 `)
-	writeInt(&b, len(newGlyphs))
-	b.WriteString(" beginbfchar\n")
-	for _, newGID := range newGlyphs {
+	for i, newGID := range newGlyphs {
+		if i%maxBfchar == 0 {
+			if i > 0 {
+				b.WriteString("endbfchar\n")
+			}
+			writeInt(&b, min(len(newGlyphs)-i, maxBfchar))
+			b.WriteString(" beginbfchar\n")
+		}
 		oldGID := reverseMap[newGID]
 		b.WriteByte('<')
 		writeHex4Upper(&b, uint16(newGID))

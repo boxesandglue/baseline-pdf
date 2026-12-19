@@ -6,7 +6,10 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"testing"
+
+	"github.com/boxesandglue/textshape/ot"
 )
 
 // toUnicodeEntries writes a PDF with face, registering the glyphs of runes,
@@ -88,4 +91,41 @@ func TestToUnicodeSkipsCompositeComponents(t *testing.T) {
 			t.Errorf("entries %v, want .notdef, U+00E4 and U+0061", got)
 		}
 	})
+}
+
+// checkBfcharLists checks that the bfchar lists of a CMap have the length they
+// declare and at most 100 entries.
+func checkBfcharLists(t *testing.T, cmap []byte) int {
+	t.Helper()
+	lists := regexp.MustCompile(`(?s)(\d+) beginbfchar\n(.*?)endbfchar`).FindAllSubmatch(cmap, -1)
+	for i, m := range lists {
+		declared, _ := strconv.Atoi(string(m[1]))
+		if got := bytes.Count(m[2], []byte("\n")); got != declared || got > 100 || got == 0 {
+			t.Errorf("bfchar list %d has %d entries and declares %d", i, got, declared)
+		}
+	}
+	return len(lists)
+}
+
+func TestCMapListLength(t *testing.T) {
+	const fontFile = "../boxesandglue/qa/fonts/upem/fonts/CrimsonPro-Regular.ttf"
+	if _, err := os.Stat(fontFile); err != nil {
+		t.Skipf("font fixture missing: %v", err)
+	}
+	face, err := NewPDFWriter(io.Discard).LoadFace(fontFile, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ glyphs, lists int }{{1, 1}, {100, 1}, {101, 2}, {250, 3}} {
+		var glyphs []ot.GlyphID
+		reverse := map[ot.GlyphID]ot.GlyphID{}
+		for i := range tc.glyphs {
+			glyphs = append(glyphs, ot.GlyphID(i))
+			reverse[ot.GlyphID(i)] = ot.GlyphID(i)
+		}
+		cmap := cmapPDF(face.face, glyphs, reverse, nil)
+		if got := checkBfcharLists(t, []byte(cmap)); got != tc.lists {
+			t.Errorf("%d glyphs: %d lists, want %d", tc.glyphs, got, tc.lists)
+		}
+	}
 }
