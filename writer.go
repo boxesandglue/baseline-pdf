@@ -392,9 +392,10 @@ func (pw *PDF) writeDocumentCatalogAndPages() (Objectnumber, error) {
 				FloatToPoint(ury),
 			)
 		}
-		if len(resHash) > 0 {
-			pageHash["Resources"] = resHash
-		}
+		// /Resources is required (ISO 32000-1, Table 30). The page tree
+		// has no inheritable entry, so a page without resources gets an
+		// empty dictionary.
+		pageHash["Resources"] = resHash
 		if page.Group != nil {
 			pageHash["Group"] = page.Group.dict()
 		}
